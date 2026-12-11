@@ -18,6 +18,7 @@ package pod
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,8 +26,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	metaserverconf "github.com/kubewharf/katalyst-core/pkg/config/agent/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
@@ -66,6 +69,107 @@ func Test_getCgroupRootPaths(t *testing.T) {
 
 type countingKubeletPodFetcher struct {
 	callCount int32
+}
+
+type snapshotSource struct {
+	pods []*v1.Pod
+	err  error
+}
+
+func (s *snapshotSource) GetPodList(context.Context, func(*v1.Pod) bool) ([]*v1.Pod, error) {
+	return s.pods, s.err
+}
+
+// TestPodListSnapshotPublishesSuccessfulGenerations verifies notifications,
+// empty-cache startup protection and isolation from consumer mutations.
+func TestPodListSnapshotPublishesSuccessfulGenerations(t *testing.T) {
+	source := &snapshotSource{}
+	w := &podFetcherImpl{kubeletPodFetcher: source, emitter: metrics.DummyMetrics{}, podConf: &metaserverconf.PodConfiguration{KubeletPodCacheSyncEmptyThreshold: 2}}
+	_, ready, ch := w.PodListSnapshot()
+	require.False(t, ready)
+	source.err = errors.New("kubelet not ready")
+	w.syncKubeletPod(context.Background())
+	select {
+	case <-ch:
+		t.Fatal("failed refresh must not publish")
+	default:
+	}
+	source.err = nil
+	source.pods = []*v1.Pod{{ObjectMeta: metav1.ObjectMeta{UID: "p1", Labels: map[string]string{"key": "original"}}}}
+	w.syncKubeletPod(context.Background())
+	select {
+	case <-ch:
+	default:
+		t.Fatal("successful refresh did not notify")
+	}
+	pods, ready, next := w.PodListSnapshot()
+	require.True(t, ready)
+	require.Len(t, pods, 1)
+	pods[0].Labels["key"] = "mutated"
+	pods, _, same := w.PodListSnapshot()
+	require.True(t, next == same)
+	require.Equal(t, "original", pods[0].Labels["key"])
+	source.pods = nil
+	w.syncKubeletPod(context.Background())
+	_, ready, _ = w.PodListSnapshot()
+	require.False(t, ready)
+	w.syncKubeletPod(context.Background())
+	pods, ready, _ = w.PodListSnapshot()
+	require.True(t, ready)
+	require.Empty(t, pods)
+}
+
+// TestGetPodListFreshNeverFallsBackToCache checks that cleanup receives fresh
+// data or an error, while ordinary cache readers and notifications are unaffected.
+func TestGetPodListFreshNeverFallsBackToCache(t *testing.T) {
+	cached := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "cached"}}
+	fresh := &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "fresh"}}
+	source := &snapshotSource{}
+	w := &podFetcherImpl{
+		kubeletPodFetcher: source,
+		kubeletPodsCache:  map[string]*v1.Pod{"cached": cached},
+	}
+	_, _, changed := w.PodListSnapshot()
+	for _, tt := range []struct {
+		name string
+		pods []*v1.Pod
+		err  error
+	}{
+		{name: "fresh", pods: []*v1.Pod{fresh}},
+		{name: "failed request", err: errors.New("kubelet unavailable")},
+		{name: "partial response with error", pods: []*v1.Pod{fresh}, err: errors.New("incomplete response")},
+		{name: "empty response"},
+		{name: "nil Pod", pods: []*v1.Pod{nil}},
+		{name: "missing UID", pods: []*v1.Pod{{}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source.pods, source.err = tt.pods, tt.err
+			got, err := w.GetPodListFresh(context.Background())
+			if tt.name == "fresh" {
+				require.NoError(t, err)
+				require.Equal(t, []*v1.Pod{fresh}, got)
+			} else {
+				require.Error(t, err)
+				require.Nil(t, got)
+				if tt.err != nil {
+					require.ErrorIs(t, err, tt.err)
+				}
+			}
+			cachedPods, ready, same := w.PodListSnapshot()
+			require.True(t, ready)
+			require.Equal(t, []*v1.Pod{cached}, cachedPods)
+			require.True(t, changed == same)
+			select {
+			case <-changed:
+				t.Fatal("fresh query must not publish a cache generation")
+			default:
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := w.GetPodListFresh(ctx)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func (f *countingKubeletPodFetcher) GetPodList(_ context.Context, _ func(*v1.Pod) bool) ([]*v1.Pod, error) {

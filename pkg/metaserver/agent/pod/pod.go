@@ -70,6 +70,13 @@ type PodFetcher interface {
 	GetPod(ctx context.Context, podUID string) (*v1.Pod, error)
 }
 
+// PodListObserver exposes successful node-local kubelet snapshots and an uncached
+// query for reconciliation. The returned channel closes after the next cache refresh.
+type PodListObserver interface {
+	PodListSnapshot() (pods []*v1.Pod, ready bool, changed <-chan struct{})
+	GetPodListFresh(context.Context) ([]*v1.Pod, error)
+}
+
 type podFetcherImpl struct {
 	kubeletPodFetcher    KubeletPodFetcher
 	runtimePodFetcher    RuntimePodFetcher
@@ -79,6 +86,7 @@ type podFetcherImpl struct {
 	kubeletPodsContinuesEmptyCount int
 	kubeletPodsCacheSkipEmptyError bool
 	kubeletPodsCacheLock           sync.RWMutex
+	kubeletPodsChanged             chan struct{}
 
 	runtimePodsCache     map[string]*RuntimePod
 	runtimePodsCacheLock sync.RWMutex
@@ -233,6 +241,52 @@ func (w *podFetcherImpl) GetPodList(ctx context.Context, podFilter func(*v1.Pod)
 	return res, nil
 }
 
+// PodListSnapshot reads both the current generation and its notification under
+// the same lock, so a refresh between reading and waiting is never lost.
+func (w *podFetcherImpl) PodListSnapshot() ([]*v1.Pod, bool, <-chan struct{}) {
+	w.kubeletPodsCacheLock.Lock()
+	if w.kubeletPodsChanged == nil {
+		w.kubeletPodsChanged = make(chan struct{})
+	}
+	// syncKubeletPod replaces the entire map; copy this generation without
+	// holding the cache lock while deep-copying potentially large Pod specs.
+	cache, changed := w.kubeletPodsCache, w.kubeletPodsChanged
+	ready := len(cache) != 0 || w.kubeletPodsCacheSkipEmptyError
+	w.kubeletPodsCacheLock.Unlock()
+	if !ready {
+		return nil, false, changed
+	}
+	pods := make([]*v1.Pod, 0, len(cache))
+	for _, p := range cache {
+		pods = append(pods, p.DeepCopy())
+	}
+	return pods, true, changed
+}
+
+// GetPodListFresh queries kubelet without falling back to cached data or publishing
+// a cache generation. Empty or incomplete responses cannot authorize cleanup.
+func (w *podFetcherImpl) GetPodListFresh(ctx context.Context) ([]*v1.Pod, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pods, err := w.kubeletPodFetcher.GetPodList(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(pods) == 0 {
+		return nil, fmt.Errorf("kubelet returns empty local Pod list")
+	}
+	for _, p := range pods {
+		if p == nil || p.UID == "" {
+			return nil, fmt.Errorf("incomplete kubelet Pod list")
+		}
+	}
+	return pods, nil
+}
+
 func (w *podFetcherImpl) GetPod(ctx context.Context, podUID string) (*v1.Pod, error) {
 	kubeletPodsCache, err := w.getKubeletPodsCache(ctx)
 	if err != nil {
@@ -354,6 +408,10 @@ func (w *podFetcherImpl) syncKubeletPod(ctx context.Context) {
 		w.kubeletPodsContinuesEmptyCount = 0
 	}
 	w.kubeletPodsCacheSkipEmptyError = w.kubeletPodsContinuesEmptyCount >= w.podConf.KubeletPodCacheSyncEmptyThreshold
+	if w.kubeletPodsChanged != nil {
+		close(w.kubeletPodsChanged)
+		w.kubeletPodsChanged = nil
+	}
 	w.kubeletPodsCacheLock.Unlock()
 }
 
