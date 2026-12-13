@@ -41,6 +41,8 @@ type Store struct {
 	mkdir  func(string) error
 	write  func(string, string) error
 	remove func(string) error
+
+	testRoot bool
 }
 
 // NewStore targets the node's /sys/fs/resctrl directory. Reads and writes check
@@ -48,6 +50,23 @@ type Store struct {
 func NewStore() *Store {
 	return &Store{root: consts.DefaultResctrlRootDir, statfs: unix.Statfs,
 		mkdir: func(p string) error { return os.Mkdir(p, 0755) }, write: writeKnob, remove: os.Remove}
+}
+
+// NewStoreWithRoot changes the filesystem root for testing. An empty root
+// retains production behavior. The caller prepares ordinary-folder fixtures;
+// no topology, control files or kernel CPU movements are synthesized.
+func NewStoreWithRoot(root string) *Store {
+	s := NewStore()
+	if root == "" || filepath.Clean(root) == consts.DefaultResctrlRootDir {
+		return s
+	}
+	s.root, s.testRoot = filepath.Clean(root), true
+	s.write = func(path, value string) error {
+		return writeKnobWithFlags(path, value, os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW)
+	}
+	// Unlike resctrlfs attributes, regular fixture files prevent plain rmdir.
+	s.remove = os.RemoveAll
+	return s
 }
 
 // lockRoot coordinates lifecycle and API operations across Store instances,
@@ -70,7 +89,11 @@ func (s *Store) lockRoot(mode int) (*os.File, error) {
 // writeKnob writes a newline-terminated value to an existing resctrl control file.
 // A short write or a close error means the caller cannot assume the update succeeded.
 func writeKnob(path, value string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	return writeKnobWithFlags(path, value, os.O_WRONLY)
+}
+
+func writeKnobWithFlags(path, value string, flags int) error {
+	f, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		return err
 	}
@@ -141,9 +164,21 @@ func (s *Store) snapshot(uid string) (map[string]Group, error) {
 
 // checkMount verifies the backing filesystem before any role directory is managed.
 func (s *Store) checkMount() error {
+	if s.testRoot {
+		if !filepath.IsAbs(s.root) || s.root == "/" ||
+			strings.HasPrefix(s.root, consts.DefaultResctrlRootDir+"/") {
+			return fmt.Errorf("%w: test root must be an absolute ordinary directory", ErrInvalid)
+		}
+	}
 	var fs unix.Statfs_t
 	if err := s.statfs(s.root, &fs); err != nil {
 		return fmt.Errorf("%w: statfs %s: %v", ErrUnsupported, s.root, err)
+	}
+	if s.testRoot {
+		if fs.Type == resctrlSuperMagic || fs.Type == unix.SYSFS_MAGIC || fs.Type == unix.PROC_SUPER_MAGIC {
+			return fmt.Errorf("%w: test root must not use a kernel control filesystem", ErrUnsupported)
+		}
+		return nil
 	}
 	if fs.Type != resctrlSuperMagic {
 		return ErrUnsupported
