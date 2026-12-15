@@ -28,6 +28,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 
 	"github.com/kubewharf/katalyst-core/pkg/consts"
+	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 )
 
@@ -119,6 +120,7 @@ func (s *Store) read(dir, role string) (Group, error) {
 	}
 	g.L3Max, g.MB, err = parseSchema(string(b))
 	if err != nil {
+		general.Warningf("[nares] [core] resctrl read parseSchema failed dir=%s role=%s err=%v schemata=%q", dir, role, err, string(b))
 		return g, err
 	}
 	b, err = os.ReadFile(filepath.Join(dir, "cpus_list"))
@@ -172,16 +174,19 @@ func (s *Store) checkMount() error {
 	}
 	var fs unix.Statfs_t
 	if err := s.statfs(s.root, &fs); err != nil {
+		general.Warningf("[nares] [core] resctrl checkMount statfs failed root=%s testRoot=%v err=%v", s.root, s.testRoot, err)
 		return fmt.Errorf("%w: statfs %s: %v", ErrUnsupported, s.root, err)
 	}
 	if s.testRoot {
 		if fs.Type == resctrlSuperMagic || fs.Type == unix.SYSFS_MAGIC || fs.Type == unix.PROC_SUPER_MAGIC {
+			general.Warningf("[nares] [core] resctrl checkMount rejected test root on kernel control filesystem root=%s fsType=0x%x", s.root, fs.Type)
 			return fmt.Errorf("%w: test root must not use a kernel control filesystem", ErrUnsupported)
 		}
 		return nil
 	}
 	if fs.Type != resctrlSuperMagic {
-		return ErrUnsupported
+		general.Warningf("[nares] [core] resctrl checkMount unsupported filesystem root=%s fsType=0x%x expected=0x%x (resctrl not mounted?)", s.root, fs.Type, resctrlSuperMagic)
+		return fmt.Errorf("%w: root %s has filesystem type 0x%x, expected resctrl 0x%x", ErrUnsupported, s.root, fs.Type, resctrlSuperMagic)
 	}
 	return nil
 }
